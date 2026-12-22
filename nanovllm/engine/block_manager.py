@@ -56,19 +56,27 @@ class BlockManager:
         self.free_block_ids.append(block_id)
 
     def can_allocate(self, seq: Sequence) -> int:
-        h = -1
-        num_cached_blocks = 0
-        num_new_blocks = seq.num_blocks
-        for i in range(seq.num_blocks - 1):
+        h = -1                          # 前一个块的哈希值。第一个块没有前缀，因此用 -1 表示
+        num_cached_blocks = 0           # 连续命中的缓存块数量
+        num_new_blocks = seq.num_blocks # 假设先按所有块都需要新分配来计算
+        # 遍历除最后一个块外的所有完整块。最后一个块可能尚未生成完整，或者仍在追加中，不参与前缀缓存匹配。
+        for i in range(seq.num_blocks - 1): 
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
-            block_id = self.hash_to_block_id.get(h, -1)
+            block_id = self.hash_to_block_id.get(h, -1) # 根据哈希查找之前缓存过的物理块 ID
+            
+            # 双重确认： 1. 未找到，2. 虽找到但可能冲突，再次比对真实token
+            # 只要不匹配，就停止寻找连续前缀缓存
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 break
-            num_cached_blocks += 1
+            # 累加连续命中的缓存块数量
+            num_cached_blocks += 1 
+            # 如果命中的块正在被其他序列使用，它可以共享，因此当前序列不需要额外分配该块
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
-        if len(self.free_block_ids) < num_new_blocks:
+
+        # 如果剩余的空闲块数量不足以分配新的块，则返回 -1，表示无法分配
+        if len(self.free_block_ids) < num_new_blocks:  
             return -1
         return num_cached_blocks
 

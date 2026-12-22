@@ -20,12 +20,12 @@ class Sequence:
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
-        self.num_tokens = len(self.token_ids)
-        self.num_prompt_tokens = len(token_ids)
-        self.num_cached_tokens = 0
-        self.num_scheduled_tokens = 0
+        self.num_tokens = len(self.token_ids)     # 总token数量
+        self.num_prompt_tokens = len(token_ids)   # prompt阶段的token数量
+        self.num_cached_tokens = 0                # 已缓存的token数量  
+        self.num_scheduled_tokens = 0             # 每个step调度的token数量，decode阶段为1，prefill阶段可能大于1
         self.is_prefill = True
-        self.block_table = []
+        self.block_table = []                     # 逻辑到物理的映射，seq.block_table[i] 表示逻辑块 i 放在哪个物理块。 
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos

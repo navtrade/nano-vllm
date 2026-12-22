@@ -18,7 +18,7 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
-        Sequence.block_size = config.kvcache_block_size
+        Sequence.block_size = config.kvcache_block_size     # KV缓存块大小
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
@@ -48,8 +48,14 @@ class LLMEngine:
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
+
+        # 计算本次生成的token数量，prefill阶段为正数，decode阶段为负数
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+        
+        
         token_ids = self.model_runner.call("run", seqs, is_prefill)
+
+        
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
@@ -72,6 +78,7 @@ class LLMEngine:
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
             t = perf_counter()
+            # step()返回本次生成的输出和生成的token数量，prefill阶段为正数，decode阶段为负数
             output, num_tokens = self.step()
             if num_tokens > 0:
                 prefill_throughput = num_tokens / (perf_counter() - t)

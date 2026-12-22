@@ -24,7 +24,7 @@ class Scheduler:
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
-        num_batched_tokens = 0
+        num_batched_tokens = 0 # 当前batche要调度的token数量
 
         # prefill
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
@@ -36,35 +36,41 @@ class Scheduler:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
                     break
+                # 计算需要分配的新块数量
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
+
+            # scheduled_seqs为[]时即first seq，允许分块prefill
             if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
+
+            # 当该序列所有 token 都完成预填充
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
 
+        # prefill优先调度
         if scheduled_seqs:
             return scheduled_seqs, True
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
+            while not self.block_manager.can_append(seq): # KV Cache 不足时会触发抢占
                 if self.running:
                     self.preempt(self.running.pop())
                 else:
-                    self.preempt(seq)
+                    self.preempt(seq) # 抢占当前序列
                     break
             else:
-                seq.num_scheduled_tokens = 1
+                seq.num_scheduled_tokens = 1 # 每个序列本轮只生成一个 token
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
@@ -75,8 +81,8 @@ class Scheduler:
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
-        self.block_manager.deallocate(seq)
-        self.waiting.appendleft(seq)
+        self.block_manager.deallocate(seq) # 释放kv cache块
+        self.waiting.appendleft(seq) 
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):

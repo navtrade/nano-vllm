@@ -40,12 +40,13 @@ class ModelRunner:
 
         if self.world_size > 1:
             if rank == 0:
+                # 主进程创建共享内存，并在所有进程之间同步
                 self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
                 dist.barrier()
             else:
                 dist.barrier()
                 self.shm = SharedMemory(name="nanovllm")
-                self.loop()
+                self.loop() # 子进程进入循环，等待主进程的调用
 
     def exit(self):
         if self.world_size > 1:
@@ -84,7 +85,7 @@ class ModelRunner:
 
     def call(self, method_name, *args):
         if self.world_size > 1 and self.rank == 0:
-            self.write_shm(method_name, *args)
+            self.write_shm(method_name, *args)  # 主进程写共享内存
         method = getattr(self, method_name, None)
         return method(*args)
 
@@ -112,6 +113,8 @@ class ModelRunner:
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
+
+        # kv_cache物理布局
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
         for module in self.model.modules():
@@ -127,40 +130,73 @@ class ModelRunner:
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
+        '''
+        ModelRunner 在 prefill 阶段（prompt 预填充）前调用的输入准备函数。
+        它把一批 Sequence 中本次要计算的 token 拼成扁平张量，
+        同时计算 KV cache 写入位置和注意力所需的变长序列元信息，
+        最后通过 set_context 把这些元信息写入全局上下文，
+        供模型各层 attention 使用。
+        '''
+        input_ids = []  # shape: [num_scheduled_tokens] 总token数
+        positions = []  # 总token数
+        cu_seqlens_q = [0] 
+        cu_seqlens_k = [0] 
         max_seqlen_q = 0
         max_seqlen_k = 0
+
+        # 每个 token 的 K/V 在全局 KV cache 里占一个一维槽位（slot），
+        # slot_mapping 记录的是“本次这批 token 的每个 token 应该写到哪个 slot
+        # slot_mapping[idx] 给出了第 idx 个 query token 的 K/V 写入地址。
         slot_mapping = []
         block_tables = None
         for seq in seqs:
+            # 已经缓存在 KV cache 中的 token 数（prefix caching 命中的前缀长度）；普通 prefill 为 0。
             start = seq.num_cached_tokens
+            # 本次要计算的 query token 数；prefill 时可能等于或小于剩余 prompt 长度（chunked prefill）
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
             seqlen_k = end
-            input_ids.extend(seq[start:end])
+
+
+            input_ids.extend(seq[start:end]) # 已缓存的前缀不重复计算
             positions.extend(range(start, end))
+
+            # FlashAttention varlen 接口要求的累积长度数组，首元素为 0；
+            # 第 i 条序列的区间是 [cu[i], cu[i+1])
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
+
+            # 用于 FlashAttention 选择 kernel。
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
+
             if not seq.block_table:    # warmup
                 continue
+
+            # [0, start)命中缓存，不用再计算
+            # [start, end) 是本次要计算的 query token，它们的 K/V 需要写入 cache
             start_block = start // self.block_size
             end_block = (end + self.block_size - 1) // self.block_size
-            for i in range(start_block, end_block):
+
+            # start_block, end_block 是本次需计算的逻辑块号，
+            # seq.block_table[i] 给出逻辑块 i 对应的物理块号。
+            for i in range(start_block, end_block): 
                 slot_start = seq.block_table[i] * self.block_size
-                if i == start_block:
-                    slot_start += start % self.block_size
-                if i != end_block - 1:
+                # 首尾可能同块
+                if i == start_block:   # 首块
+                    slot_start += start % self.block_size # 首块跳过缓存的token
+                if i != end_block - 1: # 末块
                     slot_end = seq.block_table[i] * self.block_size + self.block_size
-                else:
-                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
+                else:                  # 中间块
+                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size # 只写到本次结束位置，多出的槽位不动
+                # 结果 slot_mapping 的长度与 input_ids 一致，
+                # 一一对应每个 query token 写入 KV cache 的位置，
+                # 供 store_kvcache 使用。
                 slot_mapping.extend(range(slot_start, slot_end))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
+
+        # 搬到gpu
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -214,7 +250,11 @@ class ModelRunner:
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+
+        
         logits = self.run_model(input_ids, positions, is_prefill)
+
+        # [len(seqs)]
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
