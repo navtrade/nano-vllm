@@ -212,4 +212,11 @@ class Qwen3ForCausalLM(nn.Module):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        '''
+        Compute logits from hidden states.
+        Args:
+            hidden_states (torch.Tensor): The hidden states from the model.
+        Returns:
+            torch.Tensor: The computed logits. shape [batch_size, vocab_size]
+        '''
         return self.lm_head(hidden_states)

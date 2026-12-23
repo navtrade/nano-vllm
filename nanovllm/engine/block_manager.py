@@ -27,6 +27,7 @@ class BlockManager:
 
     def __init__(self, num_blocks: int, block_size: int):
         self.block_size = block_size
+        # 物理块号列表
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
         self.free_block_ids: deque[int] = deque(range(num_blocks))
@@ -44,6 +45,7 @@ class BlockManager:
         block_id = self.free_block_ids.popleft()
         block = self.blocks[block_id]
         assert block.ref_count == 0
+        # 如果该块之前有哈希值（被用过），并且该哈希值仍然映射到当前块号（防hash冲突），则从哈希映射中删除该条目
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
             del self.hash_to_block_id[block.hash]
         block.reset()
@@ -83,18 +85,24 @@ class BlockManager:
     def allocate(self, seq: Sequence, num_cached_blocks: int):
         assert not seq.block_table
         h = -1
-        for i in range(num_cached_blocks):
+        # num_cached_blocks由 can_allocate()计算得出
+        # 对于已经缓存的块，直接使用之前的物理块号，并增加引用计数
+        for i in range(num_cached_blocks): 
             token_ids = seq.block(i)
+
+            # 相同的本地 Token 内容但处于不同前缀位置时，不会得到相同哈希
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id[h]
             block = self.blocks[block_id]
             if block_id in self.used_block_ids:
-                block.ref_count += 1
+                block.ref_count += 1 # 增加引用计数，实现多序列共享
             else:
-                block.ref_count = 1
+                block.ref_count = 1 # 缓存块当前未被使用
                 self.free_block_ids.remove(block_id)
                 self.used_block_ids.add(block_id)
             seq.block_table.append(block_id)
+
+        # 对于未缓存的块，分配新的物理块号，并更新引用计数和哈希映射
         for i in range(num_cached_blocks, seq.num_blocks):
             seq.block_table.append(self._allocate_block())
         seq.num_cached_tokens = num_cached_blocks * self.block_size
@@ -116,13 +124,26 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
+        '''
+        用于计算新生成或新调度的完整 Token 块哈希，并更新前缀缓存索引。
+        Args:
+            seq (Sequence): 需要计算哈希的序列对象。
+        '''
+        # 已经缓存的 Token 所属的第一个未计算块
         start = seq.num_cached_tokens // self.block_size
+
+        # 本次调度后完整覆盖的块结尾。
         end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
-        if start == end: return
+        if start == end: return # 没有新完整块时直接返回
+
+        # 如果前面已有块，就使用前一个物理块的哈希作为前缀
+        # 如果是第一个块，就使用 -1 表示没有前缀
         h = self.blocks[seq.block_table[start - 1]].hash if start > 0 else -1
+
+
         for i in range(start, end):
-            block = self.blocks[seq.block_table[i]]
+            block = self.blocks[seq.block_table[i]] # 取出当前逻辑块对应的物理块对象
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
-            block.update(h, token_ids)
+            block.update(h, token_ids) # 更新物理块的哈希值和Token列表
             self.hash_to_block_id[h] = block.block_id

@@ -25,7 +25,9 @@ class Sequence:
         self.num_cached_tokens = 0                # 已缓存的token数量  
         self.num_scheduled_tokens = 0             # 每个step调度的token数量，decode阶段为1，prefill阶段可能大于1
         self.is_prefill = True
-        self.block_table = []                     # 逻辑到物理的映射，seq.block_table[i] 表示逻辑块 i 放在哪个物理块。 
+        # 逻辑到物理的映射，seq.block_table[i] 表示逻辑块 i 放在哪个物理块。 
+        # seq.block_table = [5, 9]，表示：逻辑块 0 → 物理块 5；逻辑块 1 → 物理块 9
+        self.block_table = []                     
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
@@ -58,9 +60,15 @@ class Sequence:
 
     @property
     def last_block_num_tokens(self):
+        '''
+        返回最后一个逻辑块的token数量
+        '''
         return self.num_tokens - (self.num_blocks - 1) * self.block_size
 
     def block(self, i):
+        '''
+        返回指定逻辑块的token列表
+        '''
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
 

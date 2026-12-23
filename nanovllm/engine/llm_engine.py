@@ -47,16 +47,19 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        # 本step调度的序列列表和是否为prefill阶段
         seqs, is_prefill = self.scheduler.schedule()
 
         # 计算本次生成的token数量，prefill阶段为正数，decode阶段为负数
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         
-        
+        # 每个seq预测的下一个token_id，shape [batch_size]
         token_ids = self.model_runner.call("run", seqs, is_prefill)
 
-        
+        # 更新每个seq的缓存状态和块哈希
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
+
+        # 返回已完成的序列的输出，格式为 [(seq_id, completion_token_ids), ...]
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
 
@@ -93,5 +96,7 @@ class LLMEngine:
                 pbar.update(1)
         pbar.close()
         outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
+
+        # 将token_ids解码为文本，并返回输出列表，格式为 [{"text": str, "token_ids": list[int]}, ...]
         outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
         return outputs

@@ -23,6 +23,11 @@ class Scheduler:
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        '''
+        returns:
+            scheduled_seqs: list[Sequence] - 本轮调度的序列列表
+            is_prefill: bool - 是否为prefill阶段
+        '''
         scheduled_seqs = []
         num_batched_tokens = 0 # 当前batche要调度的token数量
 
@@ -86,6 +91,7 @@ class Scheduler:
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
+            # 
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0

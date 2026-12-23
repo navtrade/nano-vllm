@@ -4,6 +4,9 @@ import torch
 
 @dataclass(slots=True)
 class Context:
+    '''
+    保存一次前向所需的注意力元数据
+    '''
     is_prefill: bool = False
     cu_seqlens_q: torch.Tensor | None = None
     cu_seqlens_k: torch.Tensor | None = None

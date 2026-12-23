@@ -18,6 +18,9 @@ def store_kvcache_kernel(
     slot_mapping_ptr,
     D: tl.constexpr,
 ):
+    '''
+    写入 KV Cache 的 Triton 核函数
+    '''
     idx = tl.program_id(0)
     slot = tl.load(slot_mapping_ptr + idx)
     if slot == -1: return
@@ -31,8 +34,11 @@ def store_kvcache_kernel(
 
 
 def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor):
-    N, num_heads, head_dim = key.shape
-    D = num_heads * head_dim
+    '''
+    Python 侧封装和校验
+    '''
+    N, num_heads, head_dim = key.shape  # N是本次提交的token数量
+    D = num_heads * head_dim            # D 是每个 token 的所有 KV head 展平后的总维度
     assert key.stride(-1) == 1 and value.stride(-1) == 1
     assert key.stride(1) == head_dim and value.stride(1) == head_dim
     assert k_cache.stride(1) == D and v_cache.stride(1) == D
@@ -54,15 +60,20 @@ class Attention(nn.Module):
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
+        # shape = (num_kvcache_blocks, block_size, num_kv_heads, head_dim,)
         self.k_cache = self.v_cache = torch.tensor([])
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
+
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache
+                # 把局部变量 k、v 重新指向整个分页 Cache 的视图：
+                # k_cache / v_cache 形状: [num_kvcache_blocks, block_size, num_kv_heads, head_dim]
+                # 它的作用就是“换数据源”：从“新算的连续张量”切换为“整个 paged KV Cache”。
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
